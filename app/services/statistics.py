@@ -663,50 +663,19 @@ async def process_statistics_batch(
 					errors.append(f"Error processing geolocation for {geo_data.uuid}: {e}")
 					logger.error(f"Error processing geolocation for {geo_data.uuid}: {e}")
 		
-		# Обновляем прогресс для playtime_daily (суммируем playtime за день для каждого пользователя)
 		if batch.sessions:
-			try:
-				from datetime import datetime, timezone, date as date_type
-				from app.services.badge_progress import get_user_id_from_minecraft_uuid
-				from app.services.quest_progress import update_progress as update_quest_progress
-				
-				today = date_type.today()
-				today_start = int(datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc).timestamp() * 1000)
-				today_end = int(datetime.combine(today, datetime.max.time()).replace(tzinfo=timezone.utc).timestamp() * 1000)
-				
-				# Группируем сессии по user_id и суммируем playtime за сегодня
-				user_playtime_map = {}  # user_id -> total_playtime_seconds
-				
-				for session_data in batch.sessions:
-					try:
-						user_id = await get_user_id_from_minecraft_uuid(session_data.uuid, db)
-						if not user_id:
-							continue
-						
-						# Проверяем, что сессия в пределах сегодня
-						if session_data.session_start < today_start or session_data.session_start > today_end:
-							continue
-						
-						# Вычисляем playtime для этой сессии (в секундах)
-						session_end = session_data.session_end or int(datetime.now(timezone.utc).timestamp() * 1000)
-						playtime_ms = session_end - session_data.session_start - (session_data.afk_time or 0)
-						playtime_seconds = max(0, playtime_ms // 1000)
-						
-						if user_id not in user_playtime_map:
-							user_playtime_map[user_id] = 0
-						user_playtime_map[user_id] += playtime_seconds
-					except Exception as e:
-						logger.error(f"Error calculating playtime for session {session_data.uuid}: {e}")
-				
-				# Обновляем прогресс для каждого пользователя
-				for user_id, total_playtime in user_playtime_map.items():
-					try:
-						await update_quest_progress("playtime_daily", user_id, 0, db, absolute_value=total_playtime)
-					except Exception as e:
-						logger.error(f"Error updating quest progress for playtime_daily for user {user_id}: {e}")
-			except Exception as e:
-				logger.error(f"Error updating playtime_daily quest progress: {e}")
-		
+			from app.services.quest_progress import refresh_daily_playtime
+			from app.services.badge_progress import get_user_id_from_minecraft_uuid
+
+			await db.flush()
+			linked_users = set()
+			for player_id in {session.uuid for session in batch.sessions}:
+				user_id = await get_user_id_from_minecraft_uuid(player_id, db)
+				if user_id:
+					linked_users.add(user_id)
+			for user_id in linked_users:
+				await refresh_daily_playtime(user_id, db)
+
 		# Обрабатываем счетчики (отдельный массив в batch)
 		if batch.counters:
 			for counter_data in batch.counters:
@@ -717,7 +686,7 @@ async def process_statistics_batch(
 						# Игрок не привязан к аккаунту - пропускаем
 						continue
 					
-					from app.services.user_counters import increment_counter, get_counter
+					from app.services.user_counters import increment_counter
 					from app.services.quest_progress import update_progress as update_quest_progress
 					from app.services.badge_progress import update_progress as update_badge_progress
 					
@@ -726,17 +695,8 @@ async def process_statistics_batch(
 						if raw_value is None:
 							continue
 						
-						# Некоторые источники присылают абсолютные значения, другие - инкременты.
-						# Чтобы поддержать оба формата, вычисляем дельту относительно сохраненного счетчика.
-						current_total = await get_counter(user_id, counter_key, db)
-						
-						if raw_value >= current_total:
-							# Похоже на абсолютное значение: дельта = разница
-							delta = raw_value - current_total
-						else:
-							# Похоже на инкремент: используем как есть
-							delta = raw_value
-						
+						delta = raw_value  # The game plugin sends increments since its previous report.
+
 						if delta and delta > 0:
 							# Обновляем счетчик в БД
 							await increment_counter(user_id, counter_key, delta, db)
@@ -799,8 +759,8 @@ async def get_minecraft_player_stats(
 	
 	# Вычисляем общее время игры
 	playtime_query = select(func.sum(
-		func.coalesce(MinecraftSession.session_end, func.extract('epoch', func.now()) * 1000) -
-		MinecraftSession.session_start - func.coalesce(MinecraftSession.afk_time, 0)
+		func.greatest(0, MinecraftSession.session_end -
+		MinecraftSession.session_start - func.greatest(0, MinecraftSession.afk_time))
 	)).where(MinecraftSession.user_id == user.id)
 
 	# Фильтруем по серверу если передан

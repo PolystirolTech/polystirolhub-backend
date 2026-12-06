@@ -175,8 +175,8 @@ async def get_server_top_players(
         select(
             GoldSourceSession.user_id,
             func.sum(
-                func.coalesce(GoldSourceSession.session_end, func.extract('epoch', func.now()) * 1000) -
-                GoldSourceSession.session_start
+                func.greatest(0, GoldSourceSession.session_end -
+                GoldSourceSession.session_start)
             ).label("total_playtime")
         )
         .where(GoldSourceSession.server_id == gs_server.id)

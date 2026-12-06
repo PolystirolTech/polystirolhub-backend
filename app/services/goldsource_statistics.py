@@ -283,52 +283,18 @@ async def process_goldsource_statistics_batch(
                     errors.append(f"Error processing session: {e}")
                     logger.error(f"Error processing session: {e}")
 
-        # Update playtime_daily quest progress
         if batch.sessions:
-            try:
-                from datetime import datetime, timezone, date as date_type
-                from app.services.quest_progress import update_progress as update_quest_progress
-                
-                today = date_type.today()
-                today_start = int(datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc).timestamp() * 1000)
-                today_end = int(datetime.combine(today, datetime.max.time()).replace(tzinfo=timezone.utc).timestamp() * 1000)
-                
-                # Group sessions by real user id and sum playtime
-                user_playtime_map = {} # real_user_id -> total_playtime_seconds
-                
-                for session_data in batch.sessions:
-                    try:
-                        real_user_id = await link_steam_to_user(db, session_data.steam_id)
-                        if not real_user_id:
-                            continue
-                            
-                        # Only today's sessions
-                        if session_data.session_start < today_start or session_data.session_start > today_end:
-                            continue
-                            
-                        session_end = session_data.session_end or int(datetime.now(timezone.utc).timestamp() * 1000)
-                        playtime_ms = session_end - session_data.session_start
-                        playtime_seconds = max(0, playtime_ms // 1000)
-                        
-                        if real_user_id not in user_playtime_map:
-                            user_playtime_map[real_user_id] = 0
-                        user_playtime_map[real_user_id] += playtime_seconds
-                    except Exception as e:
-                        logger.error(f"Error calculating GS playtime for session: {e}")
-                        
-                # Update progress for each user
-                for real_user_id, total_playtime in user_playtime_map.items():
-                    try:
-                         # We use absolute_value because we sum everything for today
-                         # In statistics.py it uses absolute_value=total_playtime
-                         # This is correct because total_playtime is the SUM of all sessions today
-                         await update_quest_progress("playtime_daily", real_user_id, 0, db, absolute_value=total_playtime)
-                    except Exception as e:
-                         logger.error(f"Error updating GS playtime quest progress: {e}")
-            except Exception as e:
-                logger.error(f"Error in GS playtime batch update: {e}")
+            from app.services.quest_progress import refresh_daily_playtime
 
-        # Process kills
+            await db.flush()
+            linked_users = set()
+            for player_id in {session.steam_id for session in batch.sessions}:
+                user_id = await link_steam_to_user(db, player_id)
+                if user_id:
+                    linked_users.add(UUID(user_id))
+            for user_id in linked_users:
+                await refresh_daily_playtime(user_id, db)
+
         if batch.kills:
             for kill_data in batch.kills:
                 try:
@@ -405,7 +371,7 @@ async def process_goldsource_statistics_batch(
                     if not user_id:
                         continue
                     
-                    from app.services.user_counters import increment_counter, get_counter
+                    from app.services.user_counters import increment_counter
                     from app.services.quest_progress import update_progress as update_quest_progress
                     from app.services.badge_progress import update_progress as update_badge_progress
                     
@@ -413,12 +379,8 @@ async def process_goldsource_statistics_batch(
                         if raw_value is None:
                             continue
                         
-                        current_total = await get_counter(user_id, counter_key, db)
-                        if raw_value >= current_total:
-                            delta = raw_value - current_total  # абсолютное значение
-                        else:
-                            delta = raw_value  # инкремент
-                        
+                        delta = raw_value  # The game plugin sends increments since its previous report.
+
                         if delta and delta > 0:
                             await increment_counter(user_id, counter_key, delta, db)
                             await update_quest_progress(counter_key, user_id, delta, db)
@@ -472,8 +434,8 @@ async def get_goldsource_player_stats(
         
     # Total playtime
     playtime_query = select(func.sum(
-        func.coalesce(GoldSourceSession.session_end, func.extract('epoch', func.now()) * 1000) -
-        GoldSourceSession.session_start
+        func.greatest(0, GoldSourceSession.session_end -
+        GoldSourceSession.session_start)
     )).where(GoldSourceSession.user_id == user.id)
 
     internal_server_id = None

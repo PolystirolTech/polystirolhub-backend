@@ -218,12 +218,15 @@ async def get_player_sessions(
 			session_start=session.session_start,
 			session_end=session.session_end,
 			session_date=datetime.fromtimestamp(session.session_start / 1000, tz=timezone.utc).strftime("%Y-%m-%d"),
-			session_date_end=datetime.fromtimestamp(session.session_end / 1000, tz=timezone.utc).strftime("%Y-%m-%d"),
+			session_date_end=(
+			datetime.fromtimestamp(session.session_end / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+			if session.session_end else None
+		),
 			mob_kills=session.mob_kills,
 			deaths=session.deaths,
 			afk_time=session.afk_time,
 			playtime=(
-				(session.session_end or 0) - session.session_start - (session.afk_time or 0)
+				max(0, session.session_end - session.session_start - max(0, session.afk_time or 0))
 				if session.session_end
 				else None
 			)
@@ -258,8 +261,8 @@ async def get_server_top_players(
 		select(
 			MinecraftSession.user_id,
 			func.sum(
-				func.coalesce(MinecraftSession.session_end, func.extract('epoch', func.now()) * 1000) -
-				MinecraftSession.session_start - func.coalesce(MinecraftSession.afk_time, 0)
+				func.greatest(0, MinecraftSession.session_end -
+				MinecraftSession.session_start - func.greatest(0, MinecraftSession.afk_time))
 			).label("total_playtime")
 		)
 		.where(MinecraftSession.server_id == mc_server.id)

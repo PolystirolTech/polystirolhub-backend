@@ -113,8 +113,11 @@ async def update_progress(
 				# Daily квесты: используем инкремент (значение за период между batch)
 				# Это правильно, т.к. счетчики в batch - это инкременты за период
 				if absolute_value is not None:
-					# Устанавливаем абсолютное значение (но не меньше текущего)
-					user_quest.progress = max(user_quest.progress, absolute_value)
+					# Для игрового времени используем пересчёт из сохранённых сессий.
+					user_quest.progress = (
+						absolute_value if condition_key == "playtime_daily"
+						else max(user_quest.progress, absolute_value)
+					)
 				else:
 					# Увеличиваем на increment (для счетчиков это инкремент за период)
 					user_quest.progress += increment
@@ -127,8 +130,11 @@ async def update_progress(
 					# Используем значение из счетчика как источник истины
 					user_quest.progress = counter_value
 				elif absolute_value is not None:
-					# Устанавливаем абсолютное значение (но не меньше текущего)
-					user_quest.progress = max(user_quest.progress, absolute_value)
+					# Для игрового времени используем пересчёт из сохранённых сессий.
+					user_quest.progress = (
+						absolute_value if condition_key == "playtime_daily"
+						else max(user_quest.progress, absolute_value)
+					)
 				else:
 					# Увеличиваем на increment (для не-счетчиков)
 					user_quest.progress += increment
@@ -338,6 +344,7 @@ async def initialize_daily_quests_for_user(
 	
 	if not available_quests:
 		logger.info(f"User {user_id} already has all available daily quests for {target_date}")
+		await check_initial_quest_conditions(user_id, all_daily_quests, db)
 		return
 	
 	# Выбираем недостающее количество квестов (до 3)
@@ -359,7 +366,9 @@ async def initialize_daily_quests_for_user(
 	logger.info(f"Initialized {len(selected_quests)} daily quests for user {user_id} on {target_date} (total: {len(existing_quest_ids) + len(selected_quests)})")
 	
 	# Проверяем выполнение условий для только что созданных daily квестов
-	await check_initial_quest_conditions(user_id, selected_quests, db)
+	assigned_ids = existing_quest_ids | {quest.id for quest in selected_quests}
+	assigned_quests = [quest for quest in all_daily_quests if quest.id in assigned_ids]
+	await check_initial_quest_conditions(user_id, assigned_quests, db)
 
 
 async def initialize_achievement_quests_for_user(
@@ -423,6 +432,54 @@ async def initialize_achievement_quests_for_user(
 	await check_initial_quest_conditions(user_id, available_quests, db)
 
 
+def daily_active_ms(start: int, end: int, afk_ms: int, day_start: int, day_end: int) -> int:
+	duration = end - start
+	if duration <= 0:
+		return 0
+	overlap = max(0, min(end, day_end) - max(start, day_start))
+	# Sessions only store total AFK, so distribute it proportionally across midnight.
+	active = duration - min(duration, max(0, afk_ms))
+	return overlap * active // duration
+
+
+async def refresh_daily_playtime(user_id: UUID, db: AsyncSession) -> None:
+	day_start = int(datetime.combine(date.today(), datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000)
+	day_end = day_start + 86_400_000
+	accounts = await db.execute(
+		select(ExternalLink.platform, ExternalLink.external_id).where(ExternalLink.user_id == user_id)
+	)
+	links = dict(accounts.all())
+	steam_id = links.get("STEAM")
+	if not steam_id:
+		steam_id = await db.scalar(
+			select(OAuthAccount.provider_account_id).where(
+				OAuthAccount.user_id == user_id, OAuthAccount.provider == "steam"
+			)
+		)
+
+	total_ms = 0
+	minecraft_id = links.get("MC")
+	if minecraft_id:
+		rows = await db.execute(
+			select(MinecraftSession.session_start, MinecraftSession.session_end, MinecraftSession.afk_time)
+			.join(MinecraftUser, MinecraftUser.id == MinecraftSession.user_id)
+			.where(MinecraftUser.uuid == minecraft_id, MinecraftSession.session_start < day_end,
+				   MinecraftSession.session_end > day_start)
+		)
+		total_ms += sum(daily_active_ms(start, end, afk or 0, day_start, day_end) for start, end, afk in rows)
+	if steam_id:
+		rows = await db.execute(
+			select(GoldSourceSession.session_start, GoldSourceSession.session_end)
+			.join(GoldSourceUser, GoldSourceUser.id == GoldSourceSession.user_id)
+			.where(GoldSourceUser.steam_id == steam_id, GoldSourceSession.session_start < day_end,
+				   GoldSourceSession.session_end > day_start)
+		)
+		total_ms += sum(daily_active_ms(start, end, 0, day_start, day_end) for start, end in rows)
+
+	await update_progress("playtime_daily", user_id, 0, db, absolute_value=total_ms // 1000,
+						  quest_type_filter=QuestType.daily)
+
+
 async def check_initial_quest_conditions(
 	user_id: UUID,
 	quests: list[Quest],
@@ -455,128 +512,9 @@ async def check_initial_quest_conditions(
 					await update_progress("link_all_platforms", user_id, 0, db, absolute_value=linked_count)
 					logger.info(f"Checked link_all_platforms for user {user_id}: {linked_count} platforms linked")
 			
-			elif quest.condition_key == "playtime_daily":
-				# Проверяем время игры за сегодня
-				# Сначала нужно получить Minecraft UUID пользователя через ExternalLink
-				external_link_result = await db.execute(
-					select(ExternalLink).where(
-						and_(
-							ExternalLink.user_id == user_id,
-							ExternalLink.platform == "MC"
-						)
-					)
-				)
-				external_link = external_link_result.scalar_one_or_none()
-				
-				if external_link:
-					# Получаем MinecraftUser по UUID
-					mc_user_result = await db.execute(
-						select(MinecraftUser).where(MinecraftUser.uuid == external_link.external_id)
-					)
-					mc_user = mc_user_result.scalar_one_or_none()
-					
-					if mc_user:
-						# Вычисляем playtime за сегодня
-						today = date.today()
-						today_start = int(datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc).timestamp() * 1000)
-						today_end = int(datetime.combine(today, datetime.max.time()).replace(tzinfo=timezone.utc).timestamp() * 1000)
-						
-						# Суммируем playtime за сегодня
-						playtime_result = await db.execute(
-							select(func.sum(
-								func.coalesce(MinecraftSession.session_end, func.extract('epoch', func.now()) * 1000) -
-								MinecraftSession.session_start - func.coalesce(MinecraftSession.afk_time, 0)
-							)).where(
-								and_(
-									MinecraftSession.user_id == mc_user.id,
-									MinecraftSession.session_start >= today_start,
-									MinecraftSession.session_start <= today_end
-								)
-							)
-						)
-						total_playtime_ms = playtime_result.scalar_one() or 0
-						total_playtime_seconds = max(0, int(total_playtime_ms // 1000))
-						
-						if total_playtime_seconds > 0:
-							await update_progress("playtime_daily", user_id, 0, db, absolute_value=total_playtime_seconds)
-							logger.info(f"Checked playtime_daily for user {user_id}: {total_playtime_seconds} seconds")
-				
-				# Проверяем время игры в GoldSource
-				
-				# Ищем Steam ID пользователя
-				# Ищем Steam ID пользователя
-				steam_id_64 = None
-				
-				# 1. Через ExternalLink (STEAM)
-				ext_link_result = await db.execute(
-					select(ExternalLink).where(
-						and_(
-							ExternalLink.user_id == user_id,
-							ExternalLink.platform == "STEAM"
-						)
-					)
-				)
-				ext_link = ext_link_result.scalar_one_or_none()
-				if ext_link:
-					steam_id_64 = ext_link.external_id
-				
-				# 2. Через OAuthAccount (steam)
-				if not steam_id_64:
-					oauth_result = await db.execute(
-						select(OAuthAccount).where(
-							and_(
-								OAuthAccount.user_id == user_id,
-								OAuthAccount.provider == "steam"
-							)
-						)
-					)
-					oauth = oauth_result.scalar_one_or_none()
-					if oauth:
-						steam_id_64 = oauth.provider_account_id
-				
-				if steam_id_64:
-					# Получаем GoldSourceUser по SteamID64
-					gs_user_result = await db.execute(
-						select(GoldSourceUser).where(GoldSourceUser.steam_id == steam_id_64)
-					)
-					gs_user = gs_user_result.scalar_one_or_none()
-					
-					if gs_user:
-						# Вычисляем playtime за сегодня
-						today = date.today()
-						today_start = int(datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc).timestamp() * 1000)
-						today_end = int(datetime.combine(today, datetime.max.time()).replace(tzinfo=timezone.utc).timestamp() * 1000)
-						
-						# Суммируем playtime за сегодня (kills, deaths, headshots - не важны здесь, только время)
-						playtime_result = await db.execute(
-							select(func.sum(
-								func.coalesce(GoldSourceSession.session_end, func.extract('epoch', func.now()) * 1000) -
-								GoldSourceSession.session_start
-							)).where(
-								and_(
-									GoldSourceSession.user_id == gs_user.id,
-									GoldSourceSession.session_start >= today_start,
-									GoldSourceSession.session_start <= today_end
-								)
-							)
-						)
-						gs_playtime_ms = playtime_result.scalar_one() or 0
-						gs_playtime_seconds = max(0, int(gs_playtime_ms // 1000))
-						
-						if gs_playtime_seconds > 0:
-							# Если уже было время из Minecraft, суммируем (точнее update_progress с absolute_value=max)
-							# Но в игре счетчик playtime_daily ОДИН на все сервера.
-							# Подсчитаем общее время
-							total_seconds = gs_playtime_seconds
-							
-							# Проверяем не было ли уже MC playtime (мы его уже посчитали выше если он был)
-							# Но total_playtime_seconds локальная переменная.
-							if 'total_playtime_seconds' in locals() and total_playtime_seconds > 0:
-								total_seconds += total_playtime_seconds
-								
-							await update_progress("playtime_daily", user_id, 0, db, absolute_value=total_seconds)
-							logger.info(f"Checked GoldSource playtime_daily for user {user_id}: {gs_playtime_seconds} seconds (total: {total_seconds})")
-			
+			elif quest.condition_key == "playtime_daily" and quest.quest_type == QuestType.daily:
+				await refresh_daily_playtime(user_id, db)
+
 			# Для других условий (server_join, deaths_in_session, blocks_traveled, messages_sent)
 			# проверка не нужна при инициализации, т.к. они событийные
 			
