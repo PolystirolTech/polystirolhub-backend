@@ -292,6 +292,21 @@ async def initialize_daily_quests_for_user(
 		)
 	)
 	all_daily_quests = result.scalars().all()
+	from app.models.game_server import GameServer, ServerStatus
+	from app.services.minecraft_quests import PREFIX
+
+	if any(q.condition_key.startswith(PREFIX) for q in all_daily_quests):
+		active_ids = await db.scalars(select(GameServer.id).where(
+			GameServer.status == ServerStatus.active,
+			GameServer.season_start <= target_date,
+			GameServer.season_end >= target_date,
+		))
+		prefixes = tuple(f"{PREFIX}{server_id}:" for server_id in active_ids)
+		all_daily_quests = [
+			q for q in all_daily_quests
+			if not q.condition_key.startswith(PREFIX) or q.condition_key.startswith(prefixes)
+		]
+
 	
 	if not all_daily_quests:
 		logger.warning(f"No active daily quests found for user {user_id}")
@@ -347,11 +362,23 @@ async def initialize_daily_quests_for_user(
 		await check_initial_quest_conditions(user_id, all_daily_quests, db)
 		return
 	
-	# Выбираем недостающее количество квестов (до 3)
-	num_quests_needed = 3 - len(existing_quest_ids)
-	num_quests = min(num_quests_needed, len(available_quests))
-	selected_quests = random.sample(available_quests, num_quests)
-	
+	# Different thresholds of the same condition compete for one slot.
+	def group(quest):
+		key = quest.condition_key
+		if key.startswith("minecraft_session:"):
+			return key.rsplit(":", 1)[0]
+		return key
+
+	used_groups = {group(q) for q in all_daily_quests if q.id in existing_quest_ids}
+	selected_quests = []
+	for quest in random.sample(available_quests, len(available_quests)):
+		if group(quest) in used_groups:
+			continue
+		selected_quests.append(quest)
+		used_groups.add(group(quest))
+		if len(existing_quest_ids) + len(selected_quests) == 3:
+			break
+
 	# Создаем UserQuest записи
 	for quest in selected_quests:
 		user_quest = UserQuest(

@@ -71,6 +71,8 @@ async def get_my_quests(
 	
 	# Синхронизируем прогресс achievement квестов с счетчиками
 	await sync_achievement_progress(current_user.id, db)
+	from app.services.minecraft_quests import refresh_minecraft_quests
+	await refresh_minecraft_quests(current_user.id, db)
 	
 	# Получаем все квесты пользователя
 	# Для daily - только сегодняшние, для achievement - все
